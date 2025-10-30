@@ -1,6 +1,6 @@
 # Makefile for camera recorder project
 
-.PHONY: clean clean-recordings all
+.PHONY: clean clean-recordings all compile
 
 # Default recording directory (matches main.py default)
 RECORDINGS_DIR = ./recordings
@@ -17,3 +17,8 @@ clean-recordings:
 
 # Alias clean to clean-recordings
 clean: clean-recordings
+
+compile:
+	@echo "Compiling all Python files..."
+	@python3 -m compileall -q .
+	@echo "Python files compiled."
