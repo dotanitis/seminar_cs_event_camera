@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Simple camera connector for Metavision event camera and a day camera (/dev/video2 by default).
 
-I try to connect to an event camera using the Metavision SDK and to a regular
-UVC camera via OpenCV. I print success messages or clear errors and exit.
+This script tries to connect to an event camera using the Metavision SDK and to a regular
+UVC camera via OpenCV. It prints success messages or clear errors and exits.
 
 Usage:
-    python main.py [--event-uri <uri>] [--video /dev/video2]
+  python main.py [--event-uri <uri>] [--video /dev/video2]
 
 Notes:
  - Metavision SDK Python bindings may be provided under different package names depending on
-     the installation. I attempt several common import names and report a helpful
-     message if none are available.
+   your installation. This script attempts several common import names and reports a helpful
+   message if none are available.
 """
 
 from __future__ import annotations
@@ -32,19 +32,6 @@ try:
     METAVISION_SDK_AVAILABLE = True
 except ImportError:
     METAVISION_SDK_AVAILABLE = False
-
-# I import OpenCV and NumPy at module load so I can handle missing packages gracefully
-try:
-    import cv2
-    CV2_AVAILABLE = True
-except Exception:
-    cv2 = None
-    CV2_AVAILABLE = False
-
-try:
-    import numpy as np
-except Exception:
-    np = None
 
 
 def start_event_recording_thread(device, raw_path):
@@ -133,22 +120,23 @@ def check_sdk(video_device: str = "/dev/video2") -> Dict[str, bool]:
     if not results["metavision_sdk"]:
         print("✗ Metavision SDK not found. Please install the Python bindings.")
 
-    # I check OpenCV and the video device using the top-level imports
-    if CV2_AVAILABLE and cv2 is not None:
-        try:
-            print("✓ OpenCV (cv2) found")
-            results["opencv"] = True
-            cap = cv2.VideoCapture(video_device)
-            if cap.isOpened():
-                print(f"✓ Can open video device: {video_device}")
-                results["video_device"] = True
-                cap.release()
-            else:
-                print(f"✗ Cannot open video device: {video_device}")
-        except Exception as e:
-            print(f"✗ Error checking video device: {e}")
-    else:
+    # Check OpenCV and video device
+    try:
+        import cv2
+        print("✓ OpenCV (cv2) found")
+        results["opencv"] = True
+        
+        cap = cv2.VideoCapture(video_device)
+        if cap.isOpened():
+            print(f"✓ Can open video device: {video_device}")
+            results["video_device"] = True
+            cap.release()
+        else:
+            print(f"✗ Cannot open video device: {video_device}")
+    except ImportError:
         print("✗ OpenCV (cv2) not found. Install with: pip install opencv-python")
+    except Exception as e:
+        print(f"✗ Error checking video device: {e}")
 
     # Check Metavision CLI tools
     try:
@@ -424,8 +412,10 @@ def display_both(event_handle: Optional[Any], day_cap: Any, duration: int, recor
 
     The event_handle may be None (no Python handle available). In that case we show a status image.
     """
-    # I rely on the top-level OpenCV import; if it's missing I cannot display
-    if not CV2_AVAILABLE or cv2 is None:
+    try:
+        import cv2
+        import time
+    except Exception:
         print("OpenCV not available for display loop.")
         return
 
@@ -641,16 +631,41 @@ def display_both(event_handle: Optional[Any], day_cap: Any, duration: int, recor
     if player_proc is not None:
         try:
             # Try to send Space to the player window so it saves recordings (if UI requires it)
-                # I don't use xdotool automation; just terminate the player process.
-                try:
-                    player_proc.terminate()
-                    player_proc.wait(timeout=2)
-                    print("metavision_player terminated")
-                except Exception:
+            try:
+                import shutil
+                import subprocess
+                import time as _time
+
+                xdotool = shutil.which("xdotool")
+                if xdotool:
+                    # Try to find window by PID
                     try:
-                        player_proc.kill()
+                        wids = subprocess.check_output([xdotool, "search", "--pid", str(player_proc.pid)], text=True).strip().splitlines()
                     except Exception:
-                        pass
+                        # fallback: search by window name
+                        try:
+                            wids = subprocess.check_output([xdotool, "search", "--name", "metavision"], text=True).strip().splitlines()
+                        except Exception:
+                            wids = []
+
+                    for wid in wids:
+                        try:
+                            subprocess.check_call([xdotool, "windowactivate", wid])
+                            _time.sleep(0.1)
+                            subprocess.check_call([xdotool, "key", "space"])  # send space
+                            print(f"Sent Space to metavision_player window (wid={wid})")
+                            _time.sleep(METAVISION_CLOSE_DELAY)
+                            break
+                        except Exception:
+                            continue
+                else:
+                    print("xdotool not found; cannot auto-send Space to metavision_player. Press Space manually before the player exits to save recordings.")
+            except Exception:
+                pass
+
+            player_proc.terminate()
+            player_proc.wait(timeout=2)
+            print("metavision_player terminated")
         except Exception:
             try:
                 player_proc.kill()
@@ -660,16 +675,39 @@ def display_both(event_handle: Optional[Any], day_cap: Any, duration: int, recor
     if event_player_record_proc is not None:
         try:
             # Try to send Space to the recording player window so it saves file
-                # I don't use xdotool automation for the recording process; just terminate it.
-                try:
-                    event_player_record_proc.terminate()
-                    event_player_record_proc.wait(timeout=2)
-                    print("metavision_player recording process terminated")
-                except Exception:
+            try:
+                import shutil
+                import subprocess
+                import time as _time
+
+                xdotool = shutil.which("xdotool")
+                if xdotool:
                     try:
-                        event_player_record_proc.kill()
+                        wids = subprocess.check_output([xdotool, "search", "--pid", str(event_player_record_proc.pid)], text=True).strip().splitlines()
                     except Exception:
-                        pass
+                        try:
+                            wids = subprocess.check_output([xdotool, "search", "--name", "metavision"], text=True).strip().splitlines()
+                        except Exception:
+                            wids = []
+
+                    for wid in wids:
+                        try:
+                            subprocess.check_call([xdotool, "windowactivate", wid])
+                            _time.sleep(0.1)
+                            subprocess.check_call([xdotool, "key", "space"])  # send space
+                            print(f"Sent Space to metavision_player recording window (wid={wid})")
+                            _time.sleep(METAVISION_CLOSE_DELAY)
+                            break
+                        except Exception:
+                            continue
+                else:
+                    print("xdotool not found; cannot auto-send Space to metavision_player recording process. Press Space manually before the player exits to save recordings.")
+            except Exception:
+                pass
+
+            event_player_record_proc.terminate()
+            event_player_record_proc.wait(timeout=2)
+            print("metavision_player recording process terminated")
         except Exception:
             try:
                 event_player_record_proc.kill()
