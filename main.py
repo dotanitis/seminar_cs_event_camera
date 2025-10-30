@@ -21,6 +21,7 @@ import threading
 import shutil
 import subprocess
 import sys
+import json
 import time
 from typing import Optional, Tuple, Any, Dict
 from util import check_sdk, try_import_metavision
@@ -29,6 +30,7 @@ import os
 try:
     from metavision_core.event_io.raw_reader import initiate_device
     from metavision_core.event_io import EventsIterator
+    from metavision_hal import I_LL_Biases
     from metavision_sdk_core import PeriodicFrameGenerationAlgorithm, ColorPalette
     METAVISION_SDK_AVAILABLE = True
 except ImportError:
@@ -82,6 +84,56 @@ def start_event_recording_thread(device, raw_path):
     t.start()
     return t, stop_event
 
+
+def print_event_camera_biases(device: Any):
+    """Prints the biases of the event camera if available."""
+    if not device:
+        return
+
+    try:
+        i_ll_biases = device.get_i_ll_biases()
+        if not i_ll_biases:
+            print("Could not get I_LL_Biases facility from device.")
+            return
+
+        biases = i_ll_biases.get_all_biases()
+        print("\n--- Event Camera Biases ---")
+        for name, value in biases.items():
+            print(f"  {name}: {value}")
+        print("---------------------------\n")
+    except Exception as e:
+        print(f"Could not read event camera biases: {e}")
+
+
+def set_biases_from_json(device: Any, json_path: str):
+    """
+    Reads bias settings from a JSON file and applies them to the device.
+    """
+    if not device:
+        print("Cannot set biases, device is not available.")
+        return
+
+    try:
+        i_ll_biases = device.get_i_ll_biases()
+        if not i_ll_biases:
+            print("Could not get I_LL_Biases facility from device to set biases.")
+            return
+
+        with open(json_path, 'r') as f:
+            settings = json.load(f)
+
+        if "ll_biases_state" in settings and "bias" in settings["ll_biases_state"]:
+            biases_to_set = settings["ll_biases_state"]["bias"]
+            print(f"\n--- Setting biases from {json_path} ---")
+            for bias_item in biases_to_set:
+                if "name" in bias_item and "value" in bias_item:
+                    i_ll_biases.set(bias_item["name"], bias_item["value"])
+                    print(f"  Set bias '{bias_item['name']}' to {bias_item['value']}")
+            print("-------------------------------------\n")
+    except Exception as e:
+        print(f"Could not set event camera biases from {json_path}: {e}")
+
+
 # Default recording time in seconds when both cameras are connected. Can be overridden
 # via the --recording-time CLI flag.
 RECORDING_TIME = int(os.environ.get("RECORDING_TIME", "10"))
@@ -125,12 +177,25 @@ def connect_event_camera(event_uri: Optional[str]) -> Tuple[bool, Optional[Any]]
             # Use empty string for auto-discovery if no URI provided
             device = initiate_device("" if event_uri is None else event_uri)
             if device and device.get_i_events_stream():
+                # We will set biases manually for more control, but you could still load other settings.
+                # device.load_configuration("settings/settings.json")
+                set_biases_from_json(device, "settings/settings.json")
+
                 print("Connected to event camera using Metavision SDK directly")
                 return True, device
         except Exception as e:
             print(f"Failed to connect using direct SDK approach: {e}")
     
-    # Fall back to older approach if direct SDK connection fails
+    # Fall back to older approach if direct SDK connection fails, try to initiate device using `metavision_core.event_io.raw_reader.initiate_device`
+    # This is a robust way to open a device, whether it's a camera or a RAW file.
+    try:
+        device = initiate_device("" if event_uri is None else event_uri)
+        if device:
+            print("Connected to event camera using metavision_core.event_io.raw_reader.initiate_device")
+            return True, device
+    except Exception as e:
+        print(f"Failed to connect using metavision_core.event_io.raw_reader.initiate_device: {e}")
+    # Try other common Metavision package names
     module, name = try_import_metavision()
     if module is None:
         print("Metavision SDK not found. Tried common package names.")
@@ -544,39 +609,6 @@ def display_both(event_handle: Optional[Any], day_cap: Any, duration: int, recor
     # Terminate spawned player process if any
     if player_proc is not None:
         try:
-            # Try to send Space to the player window so it saves recordings (if UI requires it)
-            try:
-                import shutil
-                import subprocess
-                import time as _time
-
-                xdotool = shutil.which("xdotool")
-                if xdotool:
-                    # Try to find window by PID
-                    try:
-                        wids = subprocess.check_output([xdotool, "search", "--pid", str(player_proc.pid)], text=True).strip().splitlines()
-                    except Exception:
-                        # fallback: search by window name
-                        try:
-                            wids = subprocess.check_output([xdotool, "search", "--name", "metavision"], text=True).strip().splitlines()
-                        except Exception:
-                            wids = []
-
-                    for wid in wids:
-                        try:
-                            subprocess.check_call([xdotool, "windowactivate", wid])
-                            _time.sleep(0.1)
-                            subprocess.check_call([xdotool, "key", "space"])  # send space
-                            print(f"Sent Space to metavision_player window (wid={wid})")
-                            _time.sleep(METAVISION_CLOSE_DELAY)
-                            break
-                        except Exception:
-                            continue
-                else:
-                    print("xdotool not found; cannot auto-send Space to metavision_player. Press Space manually before the player exits to save recordings.")
-            except Exception:
-                pass
-
             player_proc.terminate()
             player_proc.wait(timeout=2)
             print("metavision_player terminated")
@@ -588,37 +620,6 @@ def display_both(event_handle: Optional[Any], day_cap: Any, duration: int, recor
     # Terminate spawned event recording player process if any
     if event_player_record_proc is not None:
         try:
-            # Try to send Space to the recording player window so it saves file
-            try:
-                import shutil
-                import subprocess
-                import time as _time
-
-                xdotool = shutil.which("xdotool")
-                if xdotool:
-                    try:
-                        wids = subprocess.check_output([xdotool, "search", "--pid", str(event_player_record_proc.pid)], text=True).strip().splitlines()
-                    except Exception:
-                        try:
-                            wids = subprocess.check_output([xdotool, "search", "--name", "metavision"], text=True).strip().splitlines()
-                        except Exception:
-                            wids = []
-
-                    for wid in wids:
-                        try:
-                            subprocess.check_call([xdotool, "windowactivate", wid])
-                            _time.sleep(0.1)
-                            subprocess.check_call([xdotool, "key", "space"])  # send space
-                            print(f"Sent Space to metavision_player recording window (wid={wid})")
-                            _time.sleep(METAVISION_CLOSE_DELAY)
-                            break
-                        except Exception:
-                            continue
-                else:
-                    print("xdotool not found; cannot auto-send Space to metavision_player recording process. Press Space manually before the player exits to save recordings.")
-            except Exception:
-                pass
-
             event_player_record_proc.terminate()
             event_player_record_proc.wait(timeout=2)
             print("metavision_player recording process terminated")
@@ -667,6 +668,9 @@ def main():
 
     if ev_ok and vid_ok:
         print("Both cameras connected successfully.")
+        if ev_handle:
+            print_event_camera_biases(ev_handle)
+
         # Display both for the requested duration
         try:
             display_both(ev_handle, vid_handle, args.recording_time, record=args.record, out_dir=args.out_dir)
