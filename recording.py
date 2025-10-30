@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+"""Recording and camera connection utilities extracted from main.py.
+
+This module keeps the core logic (connecting cameras, displaying, recording)
+so that `main.py` only contains argument parsing and a thin runner.
+"""
+
+from __future__ import annotations
+
+import threading
+import datetime
+import subprocess
+import shutil
+import time
+import os
+import json
+from typing import Optional, Tuple, Any
+
+from util import try_import_metavision
+
+try:
+    from metavision_core.event_io.raw_reader import initiate_device
+    from metavision_core.event_io import EventsIterator
+    from metavision_hal import I_LL_Biases
+    from metavision_sdk_core import PeriodicFrameGenerationAlgorithm, ColorPalette
+    METAVISION_SDK_AVAILABLE = True
+except Exception:
+    # SDK pieces may not be present in all environments
+    initiate_device = None
+    EventsIterator = None
+    I_LL_Biases = None
+    PeriodicFrameGenerationAlgorithm = None
+    ColorPalette = None
+    METAVISION_SDK_AVAILABLE = False
+
+
+RECORDING_TIME = int(os.environ.get("RECORDING_TIME", "10"))
+METAVISION_CLOSE_DELAY = float(os.environ.get("METAVISION_CLOSE_DELAY", "1.0"))
+
+
+def start_event_recording_thread(device, raw_path):
+    """Start a background thread that iterates the EventsIterator to keep the
+    device event stream active while logging raw data to raw_path.
+
+    Returns (thread, stop_event).
+    """
+    stop_event = threading.Event()
+
+    def worker():
+        try:
+            ev_stream = device.get_i_events_stream()
+            if not ev_stream:
+                print("Event stream not available on device; cannot record")
+                return
+            # Start logging to file
+            try:
+                ev_stream.log_raw_data(raw_path)
+                print(f"Started direct logging to: {raw_path}")
+            except Exception as e:
+                print(f"Failed to start log_raw_data: {e}")
+                return
+
+            # Iterate events to keep the stream flowing
+            try:
+                mv_iter = EventsIterator.from_device(device=device)
+                for evs in mv_iter:
+                    if stop_event.is_set():
+                        break
+                    continue
+            except Exception as e:
+                print(f"EventsIterator loop error: {e}")
+
+            # Stop logging
+            try:
+                ev_stream.stop_log_raw_data()
+                print("Stopped direct event logging")
+            except Exception:
+                pass
+        except Exception as e:
+            print(f"Event recording thread error: {e}")
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    return t, stop_event
+
+
+def print_event_camera_biases(device: Any):
+    """Prints the biases of the event camera if available."""
+    if not device:
+        return
+
+    try:
+        i_ll_biases = device.get_i_ll_biases()
+        if not i_ll_biases:
+            print("Could not get I_LL_Biases facility from device.")
+            return
+
+        biases = i_ll_biases.get_all_biases()
+        print("\n--- Event Camera Biases ---")
+        for name, value in biases.items():
+            print(f"  {name}: {value}")
+        print("---------------------------\n")
+    except Exception as e:
+        print(f"Could not read event camera biases: {e}")
+
+
+def set_biases_from_json(device: Any, json_path: str):
+    """
+    Reads bias settings from a JSON file and applies them to the device.
+    """
+    if not device:
+        print("Cannot set biases, device is not available.")
+        return
+
+    try:
+        i_ll_biases = device.get_i_ll_biases()
+        if not i_ll_biases:
+            print("Could not get I_LL_Biases facility from device to set biases.")
+            return
+
+        with open(json_path, 'r') as f:
+            settings = json.load(f)
+
+        if "ll_biases_state" in settings and "bias" in settings["ll_biases_state"]:
+            biases_to_set = settings["ll_biases_state"]["bias"]
+            print(f"\n--- Setting biases from {json_path} ---")
+            for bias_item in biases_to_set:
+                if "name" in bias_item and "value" in bias_item:
+                    i_ll_biases.set(bias_item["name"], bias_item["value"])
+                    print(f"  Set bias '{bias_item['name']}' to {bias_item['value']}")
+            print("-------------------------------------\n")
+    except Exception as e:
+        print(f"Could not set event camera biases from {json_path}: {e}")
+
+
+def connect_event_camera(event_uri: Optional[str]) -> Tuple[bool, Optional[Any]]:
+    """Attempt to open a Metavision event camera.
+
+    If event_uri is None, attempt default discovery/opening depending on SDK.
+    Returns True on success, False otherwise and an optional handle/object.
+    """
+    # Try direct SDK approach first if available
+    if METAVISION_SDK_AVAILABLE and initiate_device is not None:
+        try:
+            device = initiate_device("" if event_uri is None else event_uri)
+            if device and device.get_i_events_stream():
+                # Apply biases if settings exist
+                set_biases_from_json(device, "settings/settings.json")
+                print("Connected to event camera using Metavision SDK directly")
+                return True, device
+        except Exception as e:
+            print(f"Failed to connect using direct SDK approach: {e}")
+
+    # Fall back to older approach using initiate_device if available
+    try:
+        if initiate_device is not None:
+            device = initiate_device("" if event_uri is None else event_uri)
+            if device:
+                print("Connected to event camera using metavision_core.event_io.raw_reader.initiate_device")
+                return True, device
+    except Exception as e:
+        print(f"Failed to connect using metavision_core.event_io.raw_reader.initiate_device: {e}")
+
+    # Try other common Metavision package names via util.try_import_metavision()
+    print(f"No direct Metavision SDK connection. Trying to import other Metavision packages...")
+    module, name = try_import_metavision()
+    if module is None:
+        print("Metavision SDK not found. Tried common package names.")
+        print("Install the Metavision SDK Python bindings or adjust PYTHONPATH.")
+        return False, None
+
+    print(f"Found Metavision package: {name}")
+
+    try:
+        if hasattr(module, "EventStream"):
+            es = getattr(module, "EventStream")
+            if event_uri:
+                stream = es.open(event_uri)
+            else:
+                stream = es.open()
+            print("Connected to event camera (EventStream API)")
+            if hasattr(stream, "close"):
+                stream.close()
+            return True, None
+
+        if hasattr(module, "Player"):
+            Player = getattr(module, "Player")
+            try:
+                player = Player(event_uri) if event_uri else Player()
+                print("Connected to event camera (Player API)")
+                return True, player
+            except Exception:
+                pass
+
+        if hasattr(module, "Camera"):
+            Camera = getattr(module, "Camera")
+            try:
+                cam = Camera.open(event_uri) if event_uri else Camera.open()
+                print("Connected to event camera (Camera API)")
+                return True, cam
+            except Exception:
+                pass
+
+        print("Metavision package found but no known open API detected in Python SDK.")
+        print("Falling back to checking SDK CLI tools (metavision_platform_info) to detect a connected device.")
+        try:
+            cli = shutil.which("metavision_platform_info")
+            if not cli:
+                print("No metavision Python API detected and 'metavision_platform_info' not found on PATH.")
+                return False, None
+
+            out = subprocess.check_output([cli, "--short"], stderr=subprocess.STDOUT, timeout=8, text=True)
+            indicators = ["Trying to open serial", "Connection:", "device0 name:", "Available Data Encoding Formats"]
+            if any(ind in out for ind in indicators):
+                print("Metavision CLI reports a connected device:")
+                print(out.strip())
+                player_cli = shutil.which("metavision_player")
+                if player_cli:
+                    print(f"Found metavision_player CLI at: {player_cli}")
+                    return True, {"cli": player_cli, "device": event_uri or ""}
+                return True, None
+            else:
+                print("metavision_platform_info did not report an attached device. Output:\n" + out.strip())
+                return False, None
+        except subprocess.CalledProcessError as e:
+            print(f"metavision_platform_info failed: {e.returncode}\n{e.output}")
+            return False, None
+        except Exception as e:
+            print(f"Error while running metavision_platform_info: {e}")
+            return False, None
+
+    except Exception as e:
+        print(f"Failed to open Metavision event camera: {e}")
+        return False, None
+
+
+def connect_day_camera(device: str) -> Tuple[bool, Optional[Any]]:
+    """Attempt to open a day camera using OpenCV.
+
+    Returns True on success, False otherwise.
+    """
+    try:
+        import cv2
+    except Exception:
+        print("OpenCV (cv2) not installed. Install with 'pip install opencv-python'.")
+        return False, None
+
+    def try_gstreamer_pipeline(device_path):
+        return (f"v4l2src device={device_path} ! "
+                "video/x-raw, format=YUY2 ! "
+                "videoconvert ! "
+                "video/x-raw, format=BGR ! "
+                "appsink")
+
+    try:
+        cap = cv2.VideoCapture(device)
+        time.sleep(0.5)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            cap.release()
+            if device.startswith("/dev/video"):
+                try:
+                    idx = int(device.replace("/dev/video", ""))
+                    cap = cv2.VideoCapture(idx)
+                    time.sleep(0.5)
+                    ok, frame = cap.read()
+                except Exception:
+                    ok = False
+            if not ok or frame is None:
+                cap.release()
+                gst_pipeline = try_gstreamer_pipeline(device)
+                print(f"Trying GStreamer pipeline: {gst_pipeline}")
+                cap = cv2.VideoCapture(gst_pipeline, cv2.CAP_GSTREAMER)
+                time.sleep(1.0)
+                ok, frame = cap.read()
+            if not ok or frame is None:
+                cap.release()
+                if device.startswith("/dev/video"):
+                    gst_pipeline = try_gstreamer_pipeline(f"/dev/video{idx}")
+                    print(f"Trying GStreamer pipeline with index: {gst_pipeline}")
+                    cap = cv2.VideoCapture(gst_pipeline, cv2.CAP_GSTREAMER)
+                    time.sleep(1.0)
+                    ok, frame = cap.read()
+
+        if ok:
+            print(f"Connected to day camera: {device}")
+            return True, cap
+        else:
+            print(f"Failed to read from day camera: {device}")
+            cap.release()
+            return False, None
+    except Exception as e:
+        print(f"Error while opening day camera {device}: {e}")
+        return False, None
+
+
+def make_status_image(text: str, width: int = 640, height: int = 480):
+    """Create a simple BGR image with a centered status text using OpenCV."""
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return None
+
+    img = np.zeros((height, width, 3), dtype=np.uint8)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = 0.7
+    thickness = 2
+    (w, h), _ = cv2.getTextSize(text, font, scale, thickness)
+    x = max(10, (width - w) // 2)
+    y = max(30, (height + h) // 2)
+    cv2.putText(img, text, (x, y), font, scale, (0, 255, 0), thickness, cv2.LINE_AA)
+    return img
+
+
+def display_both(event_handle: Optional[Any], day_cap: Any, duration: int, record: bool = True, out_dir: str = ".") -> None:
+    """Display both cameras side-by-side (or status image for event camera) for duration seconds.
+
+    The event_handle may be None (no Python handle available). In that case we show a status image.
+    """
+    try:
+        import cv2
+    except Exception:
+        print("OpenCV not available for display loop.")
+        return
+
+    start = time.time()
+    window_day = "Day Camera"
+    cv2.namedWindow(window_day, cv2.WINDOW_NORMAL)
+
+    player_proc = None
+    spawn_player = isinstance(event_handle, dict) and "cli" in event_handle
+    show_event_window = (event_handle is not None) and not spawn_player
+
+    day_writer = None
+    event_writer = None
+    day_bw_writer = None
+    event_player_record_proc = None
+    event_record_thread = None
+    event_record_stop = None
+    if record:
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except Exception:
+            pass
+
+        day_fname = os.path.join(out_dir, f"{ts}_day.mp4")
+        try:
+            ok, sample = day_cap.read()
+            if ok and sample is not None:
+                h, w = sample.shape[:2]
+                fps = day_cap.get(5) or 30.0
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                day_writer = cv2.VideoWriter(day_fname, fourcc, float(fps), (w, h))
+                if sample is not None:
+                    day_writer.write(sample)
+                print(f"Recording day camera to: {day_fname}")
+            else:
+                print("Could not sample day camera for recording; skipping day recording.")
+
+            day_bw_fname = os.path.join(out_dir, f"{ts}_day_bw.mp4")
+            if ok and sample is not None:
+                day_bw_writer = cv2.VideoWriter(day_bw_fname, fourcc, float(fps), (w, h), isColor=False)
+                day_bw_writer.write(cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY))
+                print(f"Recording grayscale day camera to: {day_bw_fname}")
+        except Exception as e:
+            print(f"Failed to start day camera recording: {e}")
+
+        if isinstance(event_handle, object) and hasattr(event_handle, 'get_i_events_stream'):
+            try:
+                event_raw = os.path.join(out_dir, f"{ts}_event.raw")
+                print(f"Starting direct event recording to: {event_raw}")
+                event_record_thread, event_record_stop = start_event_recording_thread(event_handle, event_raw)
+            except Exception as e:
+                print(f"Failed to start direct event recording thread: {e}")
+        elif spawn_player and isinstance(event_handle, dict):
+            try:
+                player_cli = event_handle["cli"]
+                event_raw = os.path.join(out_dir, f"{ts}_event.raw")
+                event_bias = os.path.join(out_dir, f"{ts}_event.bias")
+                cmd = [player_cli, "-o", event_raw, "--output-bias-file", event_bias]
+                if event_handle.get("device"):
+                    cmd += [event_handle["device"]]
+                event_player_record_proc = subprocess.Popen(cmd)
+                print(f"Spawned metavision_player for recording (pid={event_player_record_proc.pid}) -> {event_raw} (+ bias file)")
+            except Exception as e:
+                print(f"Failed to spawn metavision_player for recording with -o/--output-bias-file: {e}")
+        elif show_event_window and event_handle is not None:
+            try:
+                sample_frame = None
+                if hasattr(event_handle, "read"):
+                    res = event_handle.read()
+                    if isinstance(res, tuple) and len(res) >= 2:
+                        sample_frame = res[1]
+                    else:
+                        sample_frame = res
+                for meth in ("get_next_image", "get_next_frame", "get_frame"):
+                    if sample_frame is None and hasattr(event_handle, meth):
+                        res = getattr(event_handle, meth)()
+                        if isinstance(res, tuple) and len(res) >= 2:
+                            sample_frame = res[1]
+                        else:
+                            sample_frame = res
+
+                if sample_frame is not None:
+                    if len(sample_frame.shape) == 2:
+                        sample_frame = cv2.cvtColor(sample_frame, cv2.COLOR_GRAY2BGR)
+                    eh_h, eh_w = sample_frame.shape[:2]
+                    fps = 30.0
+                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                    event_fname = os.path.join(out_dir, f"{ts}_event.mp4")
+                    event_writer = cv2.VideoWriter(event_fname, fourcc, float(fps), (eh_w, eh_h))
+                    event_writer.write(sample_frame)
+                    print(f"Recording event camera to: {event_fname}")
+                else:
+                    print("No sample frame from Python event handle; skipping event recording via Python.")
+            except Exception as e:
+                print(f"Failed to start event camera recording via Python: {e}")
+
+    if spawn_player:
+        try:
+            cmd = [event_handle["cli"]]
+            if event_handle.get("device"):
+                cmd += [event_handle["device"]]
+            player_proc = subprocess.Popen(cmd)
+            print(f"Spawned metavision player process (pid={player_proc.pid})")
+        except Exception as e:
+            print(f"Failed to spawn metavision_player: {e}")
+
+    if show_event_window:
+        window_event = "Metavision"
+        cv2.namedWindow(window_event, cv2.WINDOW_NORMAL)
+
+        event_supported_read = None
+        for meth in ("read", "get_next_image", "get_next_frame", "get_frame"):
+            if hasattr(event_handle, meth):
+                event_supported_read = meth
+                break
+
+    while time.time() - start < duration:
+        ok_day, frame_day = day_cap.read()
+        if not ok_day or frame_day is None:
+            frame_day = make_status_image("Day camera: no frame", 640, 480)
+
+        cv2.imshow(window_day, frame_day)
+
+        if record and day_writer is not None and frame_day is not None:
+            try:
+                day_writer.write(frame_day)
+            except Exception:
+                pass
+        if record and day_bw_writer is not None and frame_day is not None:
+            try:
+                day_bw_writer.write(cv2.cvtColor(frame_day, cv2.COLOR_BGR2GRAY))
+            except Exception:
+                pass
+
+        if show_event_window:
+            frame_event = None
+            try:
+                if event_supported_read:
+                    fn = getattr(event_handle, event_supported_read)
+                    res = fn()
+                    if isinstance(res, tuple) and len(res) >= 2:
+                        frame_event = res[1]
+                    else:
+                        frame_event = res
+                else:
+                    frame_event = make_status_image("Event camera: no frame-read API", 640, 480)
+            except Exception:
+                frame_event = make_status_image("Event camera: error reading frames", 640, 480)
+
+            try:
+                if frame_event is not None:
+                    cv2.imshow(window_event, frame_event)
+                    if record and event_writer is not None:
+                        try:
+                            event_writer.write(frame_event if len(frame_event.shape) == 3 else cv2.cvtColor(frame_event, cv2.COLOR_GRAY2BGR))
+                        except Exception:
+                            pass
+            except Exception:
+                cv2.imshow(window_event, make_status_image("Display error", 640, 480))
+
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            break
+
+    cv2.destroyWindow(window_day)
+    if show_event_window:
+        cv2.destroyWindow(window_event)
+
+    if event_record_stop is not None:
+        try:
+            event_record_stop.set()
+            if event_record_thread is not None:
+                event_record_thread.join(timeout=3)
+        except Exception as e:
+            print(f"Error stopping event recording thread: {e}")
+    else:
+        try:
+            if record and isinstance(event_handle, object) and hasattr(event_handle, 'get_i_events_stream'):
+                events_stream = event_handle.get_i_events_stream()
+                if events_stream:
+                    try:
+                        events_stream.stop_log_raw_data()
+                        print("Event recording stopped (fallback)")
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    try:
+        day_cap.release()
+    except Exception:
+        pass
+
+    if player_proc is not None:
+        try:
+            player_proc.terminate()
+            player_proc.wait(timeout=2)
+            print("metavision_player terminated")
+        except Exception:
+            try:
+                player_proc.kill()
+            except Exception:
+                pass
+    if event_player_record_proc is not None:
+        try:
+            event_player_record_proc.terminate()
+            event_player_record_proc.wait(timeout=2)
+            print("metavision_player recording process terminated")
+        except Exception:
+            try:
+                event_player_record_proc.kill()
+            except Exception:
+                pass
+
+    try:
+        if day_writer is not None:
+            day_writer.release()
+        if day_bw_writer is not None:
+            day_bw_writer.release()
+    except Exception:
+        pass
+    try:
+        if event_writer is not None:
+            event_writer.release()
+    except Exception:
+        pass
+
+
+def run(event_uri: Optional[str], video_device: str, recording_time: int, record: bool, out_dir: str) -> int:
+    """High-level runner used by main.py. Returns an exit code.
+
+    Exit codes preserved from original main.py:
+      0 - success
+      2 - event ok, day failed
+      3 - day ok, event failed
+      4 - both failed
+    """
+    print("Starting camera connector...")
+    ev_ok, ev_handle = connect_event_camera(event_uri)
+    vid_ok, vid_handle = connect_day_camera(video_device)
+
+    if ev_ok and vid_ok:
+        print("Both cameras connected successfully.")
+        if ev_handle:
+            print_event_camera_biases(ev_handle)
+        try:
+            display_both(ev_handle, vid_handle, recording_time, record=record, out_dir=out_dir)
+        except Exception as e:
+            print(f"Error during display: {e}")
+
+        if ev_handle is not None:
+            for m in ("close", "stop", "release"):
+                if hasattr(ev_handle, m):
+                    try:
+                        getattr(ev_handle, m)()
+                    except Exception:
+                        pass
+
+        print("Finished display — exiting.")
+        return 0
+    elif ev_ok:
+        print("Event camera connected, but day camera failed.")
+        return 2
+    elif vid_ok:
+        print("Day camera connected, but event camera failed.")
+        if vid_handle is not None and hasattr(vid_handle, "release"):
+            try:
+                vid_handle.release()
+            except Exception:
+                pass
+        return 3
+    else:
+        print("Both cameras failed to connect.")
+        return 4
