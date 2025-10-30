@@ -23,6 +23,7 @@ import subprocess
 import sys
 import time
 from typing import Optional, Tuple, Any, Dict
+from util import check_sdk, try_import_metavision
 import os
 
 try:
@@ -86,94 +87,7 @@ def start_event_recording_thread(device, raw_path):
 RECORDING_TIME = int(os.environ.get("RECORDING_TIME", "10"))
 
 
-def check_sdk(video_device: str = "/dev/video2") -> Dict[str, bool]:
-    """Check if all required SDK components and devices are available.
-    
-    Returns a dictionary with status of each component.
-    """
-    results = {
-        "metavision_sdk": False,
-        "opencv": False,
-        "video_device": False,
-        "metavision_tools": False,
-        "event_camera": False
-    }
-    
-    print("Checking SDK and prerequisites...")
-    print("\nChecking Python imports...")
-    
-    # Check Metavision SDK
-    found_packages = []
-    required_packages = ["metavision_sdk", "metavision_core", "metavision_hal"]
-    for pkg in required_packages:
-        try:
-            __import__(pkg)
-            print(f"✓ Found {pkg}")
-            found_packages.append(pkg)
-        except ImportError:
-            print(f"✗ {pkg} not found")
-            continue
-    
-    # We consider the SDK present if at least one package is found
-    # (different installations might use different package names)
-    results["metavision_sdk"] = len(found_packages) > 0
-    if not results["metavision_sdk"]:
-        print("✗ Metavision SDK not found. Please install the Python bindings.")
 
-    # Check OpenCV and video device
-    try:
-        import cv2
-        print("✓ OpenCV (cv2) found")
-        results["opencv"] = True
-        
-        cap = cv2.VideoCapture(video_device)
-        if cap.isOpened():
-            print(f"✓ Can open video device: {video_device}")
-            results["video_device"] = True
-            cap.release()
-        else:
-            print(f"✗ Cannot open video device: {video_device}")
-    except ImportError:
-        print("✗ OpenCV (cv2) not found. Install with: pip install opencv-python")
-    except Exception as e:
-        print(f"✗ Error checking video device: {e}")
-
-    # Check Metavision CLI tools
-    try:
-        tools = ["metavision_platform_info", "metavision_player"]
-        tools_found = True
-        for tool in tools:
-            path = shutil.which(tool)
-            if path:
-                print(f"✓ Found {tool} at: {path}")
-            else:
-                print(f"✗ {tool} not found in PATH")
-                tools_found = False
-        
-        results["metavision_tools"] = tools_found
-
-        # Check for connected event camera
-        if shutil.which("metavision_platform_info"):
-            try:
-                out = subprocess.check_output(
-                    ["metavision_platform_info", "--short"],
-                    stderr=subprocess.STDOUT,
-                    timeout=5,
-                    text=True
-                )
-                if any(x in out for x in ["Trying to open serial", "Connection:", "device0 name:"]):
-                    print("✓ metavision_platform_info detects a device")
-                    results["event_camera"] = True
-                else:
-                    print("✗ No event camera detected by metavision_platform_info")
-            except Exception as e:
-                print(f"✗ Error running metavision_platform_info: {e}")
-    except Exception as e:
-        print(f"✗ Error checking Metavision tools: {e}")
-
-    return results
-
-# Delay in seconds between sending space key and closing metavision_player windows
 METAVISION_CLOSE_DELAY = float(os.environ.get("METAVISION_CLOSE_DELAY", "1.0"))
 
 
