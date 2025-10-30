@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Simple camera connector for Metavision event camera and a day camera (/dev/video0 by default).
+"""Simple camera connector for Metavision event camera and a day camera (/dev/video2 by default).
 
 This script tries to connect to an event camera using the Metavision SDK and to a regular
 UVC camera via OpenCV. It prints success messages or clear errors and exits.
 
 Usage:
-  python main.py [--event-uri <uri>] [--video /dev/video0]
+  python main.py [--event-uri <uri>] [--video /dev/video2]
 
 Notes:
  - Metavision SDK Python bindings may be provided under different package names depending on
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import threading
 import shutil
 import subprocess
 import sys
@@ -32,12 +33,60 @@ try:
 except ImportError:
     METAVISION_SDK_AVAILABLE = False
 
+
+def start_event_recording_thread(device, raw_path):
+    """Start a background thread that iterates the EventsIterator to keep the
+    device event stream active while logging raw data to raw_path.
+
+    Returns (thread, stop_event).
+    """
+    stop_event = threading.Event()
+
+    def worker():
+        try:
+            ev_stream = device.get_i_events_stream()
+            if not ev_stream:
+                print("Event stream not available on device; cannot record")
+                return
+            # Start logging to file
+            try:
+                ev_stream.log_raw_data(raw_path)
+                print(f"Started direct logging to: {raw_path}")
+            except Exception as e:
+                print(f"Failed to start log_raw_data: {e}")
+                return
+
+            # Iterate events to keep the stream flowing
+            try:
+                mv_iter = EventsIterator.from_device(device=device)
+                for evs in mv_iter:
+                    if stop_event.is_set():
+                        break
+                    # lightweight loop; no per-event processing required here
+                    continue
+            except Exception as e:
+                # If iteration fails, still ensure we stop logging
+                print(f"EventsIterator loop error: {e}")
+
+            # Stop logging
+            try:
+                ev_stream.stop_log_raw_data()
+                print("Stopped direct event logging")
+            except Exception:
+                pass
+        except Exception as e:
+            print(f"Event recording thread error: {e}")
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    return t, stop_event
+
 # Default recording time in seconds when both cameras are connected. Can be overridden
 # via the --recording-time CLI flag.
 RECORDING_TIME = int(os.environ.get("RECORDING_TIME", "10"))
 
 
-def check_sdk(video_device: str = "/dev/video0") -> Dict[str, bool]:
+def check_sdk(video_device: str = "/dev/video2") -> Dict[str, bool]:
     """Check if all required SDK components and devices are available.
     
     Returns a dictionary with status of each component.
@@ -382,6 +431,8 @@ def display_both(event_handle: Optional[Any], day_cap: Any, duration: int, recor
     day_writer = None
     event_writer = None
     event_player_record_proc = None
+    event_record_thread = None
+    event_record_stop = None
     if record:
         import datetime
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -413,14 +464,12 @@ def display_both(event_handle: Optional[Any], day_cap: Any, duration: int, recor
         # Event camera recording: try direct SDK recording first, fallback to other methods
         if isinstance(event_handle, object) and hasattr(event_handle, 'get_i_events_stream'):
             try:
-                # Using direct SDK recording (most reliable method)
-                events_stream = event_handle.get_i_events_stream()
-                if events_stream:
-                    event_raw = os.path.join(out_dir, f"{ts}_event.raw")
-                    print(f"Recording events directly to: {event_raw}")
-                    events_stream.log_raw_data(event_raw)
+                # Start a background thread that iterates EventsIterator and logs raw data
+                event_raw = os.path.join(out_dir, f"{ts}_event.raw")
+                print(f"Starting direct event recording to: {event_raw}")
+                event_record_thread, event_record_stop = start_event_recording_thread(event_handle, event_raw)
             except Exception as e:
-                print(f"Failed to start direct event recording: {e}")
+                print(f"Failed to start direct event recording thread: {e}")
         elif spawn_player and isinstance(event_handle, dict):
             # Fallback: Spawn metavision_player to record using '-o <raw>' and '--output-bias-file <bias>'
             try:
@@ -550,15 +599,27 @@ def display_both(event_handle: Optional[Any], day_cap: Any, duration: int, recor
     if show_event_window:
         cv2.destroyWindow(window_event)
 
-    # Stop event recording if using direct SDK
-    if record and isinstance(event_handle, object) and hasattr(event_handle, 'get_i_events_stream'):
+    # Stop event recording if a background recording thread was started
+    if event_record_stop is not None:
         try:
-            events_stream = event_handle.get_i_events_stream()
-            if events_stream:
-                events_stream.stop_log_raw_data()
-                print("Event recording stopped")
+            event_record_stop.set()
+            if event_record_thread is not None:
+                event_record_thread.join(timeout=3)
         except Exception as e:
-            print(f"Error stopping event recording: {e}")
+            print(f"Error stopping event recording thread: {e}")
+    else:
+        # Fallback: try to stop via device API if available
+        try:
+            if record and isinstance(event_handle, object) and hasattr(event_handle, 'get_i_events_stream'):
+                events_stream = event_handle.get_i_events_stream()
+                if events_stream:
+                    try:
+                        events_stream.stop_log_raw_data()
+                        print("Event recording stopped (fallback)")
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 
     # Release day camera
     try:
@@ -669,7 +730,7 @@ def display_both(event_handle: Optional[Any], day_cap: Any, duration: int, recor
 def parse_args():
     p = argparse.ArgumentParser(description="Connect to Metavision event camera and day camera.")
     p.add_argument("--event-uri", help="Event camera URI/path or device id (optional)")
-    p.add_argument("--video", default="/dev/video0", help="Day camera device (default /dev/video0)")
+    p.add_argument("--video", default="/dev/video2", help="Day camera device (default /dev/video2)")
     p.add_argument("--recording-time", type=int, default=RECORDING_TIME,
                    help=f"How many seconds to display both cameras when connected (default {RECORDING_TIME})")
     p.add_argument("--no-record", dest="record", action="store_false", help="Disable recording (enabled by default)")
