@@ -1,0 +1,6 @@
+opencv-python
+# Metavision SDK Python bindings are typically provided by Inivation/Prophesee outside PyPI
+# so they are not listed here. Install your vendor-provided package separately.
+numpy
+# Metavision SDK Python bindings are typically provided by Inivation/Prophesee outside PyPI
+# so they are not listed here. Install your vendor-provided package separately.
